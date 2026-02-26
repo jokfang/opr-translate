@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "OPR Polish Translator",
+  "version": "1.1",
+  "description": "Remplace les descriptions OPR sur Army Forge",
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "OPR Translator"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://army-forge.onepagerules.com/*",
+    "https://raw.githubusercontent.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://army-forge.onepagerules.com/*"],
+      "js": ["content.js", "Tlumacz_OPR.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
