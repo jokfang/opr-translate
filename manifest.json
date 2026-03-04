@@ -1,7 +1,7 @@
 ﻿{
   "manifest_version": 3,
   "name": "OPR Translator - Alpha",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Remplace les descriptions OPR sur Army Forge",
   "action": {
     "default_popup": "popup.html",

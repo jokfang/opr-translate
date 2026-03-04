@@ -2,9 +2,9 @@
 
 extension chrome qui remplace automatiquement les descriptions des compétences sur la page Army Forge OPR en utilisant un fichier externe.
 
-**Mise à jour 3.5.1:**
+**Mise à jour 3.5.2:**
 
-Je suis en train de traduire la mise à jour 3.5.1. Malheureusement, en raison de l’ajout des info-bulles (tooltips), la traduction est plus difficile. Pour le moment, les traductions complètes fonctionnent sur la dernière page de création de liste lors de l’impression (là où il n’y a pas d’info-bulles).
+Je suis en train d'importer les traductions de la mise à jour 3.5.2. Pour le moment, les traductions fonctionnent sur les compétences AoF en particulier.
 
 **Installation:**
 
