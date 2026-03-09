@@ -26,10 +26,10 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     function updateUI(enabled) {
-        toggleBtn.textContent = enabled ? "Désactiver" : "Activer";
+        toggleBtn.textContent = enabled ? "D\u00E9sactiver" : "Activer";
         toggleBtn.className = enabled ? "on" : "off";
         statusText.textContent = enabled
             ? "Extension active sur Army Forge"
-            : "Extension désactivée";
+            : "Extension d\u00E9sactiv\u00E9e sur Army Forge";
     }
 });

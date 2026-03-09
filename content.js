@@ -5,14 +5,15 @@ chrome.storage.sync.get(["enabled"], (result) => {
 });
 
 chrome.runtime.onMessage.addListener((message) => {
-    if (message.type === "TOGGLE_TRANSLATION") {
-        isEnabled = message.enabled;
-        console.log("✅ OPR Translator chargé sur Army Forge");
+    if (message.type !== "TOGGLE_TRANSLATION") return;
+    isEnabled = message.enabled;
+    location.reload();
+});
 
-        if (isEnabled) {
-            location.reload(); // recharge pour réappliquer traduction
-        } else {
-            location.reload(); // recharge pour revenir en anglais
-        }
-    }
+chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "sync" || !changes.enabled) return;
+    const nextEnabled = changes.enabled.newValue ?? true;
+    if (nextEnabled === isEnabled) return;
+    isEnabled = nextEnabled;
+    location.reload();
 });
