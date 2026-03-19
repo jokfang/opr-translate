@@ -4,7 +4,9 @@
     const jsonUrl = 'https://raw.githubusercontent.com/jokfang/Johammer.github.io/refs/heads/main/public/locales/rules/common-rules.dictionary.ts';
     const sourceLang = 'en';
     const preferredTargetLangs = ['pl', 'fr'];
+    const debugFracas = false;
     let enabled = true;
+    let lastHoveredRuleTitle = '';
 
     function loadEnabledState() {
         return new Promise((resolve) => {
@@ -29,6 +31,48 @@
 
     function escapeRegExp(string) {
         return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function logFracas(label, payload) {
+        if (!debugFracas) return;
+        try {
+            console.log(`[opr-fracas] ${label}`, payload);
+        } catch {
+            // Ignore logging failures.
+        }
+    }
+
+    function describeNodeForLog(node) {
+        if (!node) return null;
+        if (node.nodeType === Node.TEXT_NODE) {
+            return {
+                type: 'text',
+                text: normalizeLookupText(node.nodeValue || '')
+            };
+        }
+        if (!(node instanceof Element)) {
+            return {
+                type: `node-${node.nodeType || 'unknown'}`
+            };
+        }
+
+        return {
+            type: node.tagName,
+            id: node.id || '',
+            className: node.className || '',
+            role: node.getAttribute('role') || '',
+            ariaLabelledBy: node.getAttribute('aria-labelledby') || '',
+            text: normalizeLookupText(node.textContent || '').slice(0, 200)
+        };
+    }
+
+    function shouldLogFracasText(text) {
+        if (!debugFracas || typeof text !== 'string') return false;
+        const v = text.toLowerCase();
+        return (
+            v.includes('smash') ||
+            v.includes('fracas')
+        );
     }
 
     function normalizeLookupText(text) {
@@ -97,6 +141,50 @@
         return chunks;
     }
 
+    function replaceKeyTags(text, resolveKeyword, preserveTags = false) {
+        if (typeof text !== 'string' || !text) return text;
+        let output = text;
+        const keyTagPattern = /<\s*key\s*>([^<>]*)<\s*\/\s*key\s*>/gi;
+
+        for (let i = 0; i < 20; i++) {
+            let replaced = false;
+            output = output.replace(keyTagPattern, (_, rawKeyword) => {
+                replaced = true;
+                const keyword = String(rawKeyword || '').trim();
+                if (!keyword) return preserveTags ? '<key></key>' : '';
+                const resolved = typeof resolveKeyword === 'function' ? resolveKeyword(keyword) : keyword;
+                const finalKeyword = typeof resolved === 'string' && resolved ? resolved : keyword;
+                return preserveTags ? `<key>${finalKeyword}</key>` : finalKeyword;
+            });
+
+            if (!replaced) break;
+        }
+
+        return preserveTags ? output : output.replace(/<\s*\/?\s*key\s*>/gi, '');
+    }
+
+    function parseKeyedTemplate(text) {
+        if (typeof text !== 'string' || !text) return null;
+        const segments = [];
+        const keyTagPattern = /<\s*key\s*>([^<>]*)<\s*\/\s*key\s*>/gi;
+        let lastIndex = 0;
+        let match;
+
+        while ((match = keyTagPattern.exec(text)) !== null) {
+            if (match.index > lastIndex) {
+                segments.push({ type: 'text', value: text.slice(lastIndex, match.index) });
+            }
+            segments.push({ type: 'key', value: String(match[1] || '').trim() });
+            lastIndex = match.index + match[0].length;
+        }
+
+        if (lastIndex < text.length) {
+            segments.push({ type: 'text', value: text.slice(lastIndex) });
+        }
+
+        return segments.length > 0 ? segments : [{ type: 'text', value: text }];
+    }
+
     function addDescriptionChunkMappings(descriptions, sourceText, targetText) {
         const sourceChunks = getOutsideKeyTextChunks(sourceText);
         const targetChunks = getOutsideKeyTextChunks(targetText);
@@ -116,6 +204,252 @@
 
             if (!descriptions[sourceChunk]) {
                 descriptions[sourceChunk] = targetChunk;
+            }
+        }
+    }
+
+    function extractRuleTitleFromContainer(container) {
+        let current = container;
+
+        for (let depth = 0; depth < 4 && current; depth++) {
+            const parent = current.parentElement;
+            if (!parent || !parent.children) {
+                current = parent;
+                continue;
+            }
+
+            const siblings = Array.from(parent.children);
+            const index = siblings.indexOf(current);
+            if (index > 0) {
+                for (let i = index - 1; i >= 0; i--) {
+                    const sibling = siblings[i];
+                    const text = String(sibling?.textContent || '').trim();
+                    if (!text) continue;
+
+                    const normalized = text.replace(/\s*:\s*$/, '').trim();
+                    if (normalized) return normalized;
+                }
+            }
+
+            current = parent;
+        }
+
+        return '';
+    }
+
+    function getDescriptionTemplateContainers(root) {
+        if (!(root instanceof HTMLElement)) return [];
+
+        const containers = [];
+        const seen = new Set();
+        const add = (element) => {
+            if (!(element instanceof HTMLElement)) return;
+            if (!element.querySelector('span.rule-list-item')) return;
+            if (seen.has(element)) return;
+            seen.add(element);
+            containers.push(element);
+        };
+
+        if (root.matches('.MuiTypography-root')) {
+            add(root);
+        }
+
+        for (const element of root.querySelectorAll('.MuiTypography-root')) {
+            add(element);
+        }
+
+        return containers;
+    }
+
+    function buildTemplateFragment(container, template) {
+        const segments = parseKeyedTemplate(template);
+        if (!Array.isArray(segments) || segments.length === 0) return null;
+
+        const fragment = document.createDocumentFragment();
+        const keySpans = Array.from(container.querySelectorAll('span.rule-list-item'));
+        const availableKeySpans = [...keySpans];
+        const fallbackKeyTemplate = keySpans[0] || null;
+        const textSpanTemplate = Array.from(container.children || []).find((child) => {
+            return child instanceof HTMLElement && !child.classList.contains('rule-list-item');
+        });
+
+        for (const segment of segments) {
+            if (segment.type === 'text') {
+                if (!segment.value) continue;
+                if (textSpanTemplate instanceof HTMLElement) {
+                    const textSpan = textSpanTemplate.cloneNode(false);
+                    textSpan.textContent = segment.value;
+                    fragment.appendChild(textSpan);
+                } else {
+                    fragment.appendChild(document.createTextNode(segment.value));
+                }
+                continue;
+            }
+
+            const keySpanIndex = availableKeySpans.findIndex((span) => {
+                return String(span.textContent || '').trim() === segment.value;
+            });
+
+            const keySpan = keySpanIndex >= 0
+                ? availableKeySpans.splice(keySpanIndex, 1)[0]
+                : fallbackKeyTemplate instanceof HTMLElement
+                    ? fallbackKeyTemplate.cloneNode(false)
+                    : document.createElement('span');
+
+            if (!keySpan.classList.contains('rule-list-item')) {
+                keySpan.className = `${keySpan.className ? `${keySpan.className} ` : ''}rule-list-item`.trim();
+            }
+            keySpan.textContent = segment.value;
+            fragment.appendChild(keySpan);
+        }
+
+        return fragment;
+    }
+
+    function applyRuleDescriptionTemplates(root, descriptionTemplatesByTitle, forcedTitle = '') {
+        if (!(root instanceof HTMLElement) || !descriptionTemplatesByTitle) return;
+        const containers = getDescriptionTemplateContainers(root);
+        const watch = shouldLogFracasText(forcedTitle);
+
+        if (watch) {
+            logFracas('template-block-scan', {
+                forcedTitle,
+                containers: containers.length,
+                hasTemplate: typeof descriptionTemplatesByTitle[normalizeLookupText(forcedTitle)] === 'string'
+            });
+        }
+
+        for (const container of containers) {
+            const keySpans = container.querySelectorAll('span.rule-list-item');
+            if (!keySpans.length) continue;
+
+            const title = forcedTitle || extractRuleTitleFromContainer(container);
+            const normalizedTitle = normalizeLookupText(title);
+            if (!normalizedTitle) continue;
+
+            const template = descriptionTemplatesByTitle[normalizedTitle];
+            if (typeof template !== 'string' || !template) continue;
+
+            const expectedText = normalizeLookupText(unwrapKeyTags(template));
+            const currentText = normalizeLookupText(container.textContent || '');
+            if (watch) {
+                logFracas('template-block-match', {
+                    normalizedTitle,
+                    currentText,
+                    expectedText
+                });
+            }
+            if (expectedText && currentText === expectedText) continue;
+
+            const fragment = buildTemplateFragment(container, template);
+            if (!fragment) continue;
+
+            container.textContent = '';
+            container.appendChild(fragment);
+            if (watch) {
+                logFracas('template-block-applied', { normalizedTitle });
+            }
+        }
+    }
+
+    function buildInlineTooltipDescriptionFragment(paragraph, title, template) {
+        const segments = parseKeyedTemplate(template);
+        if (!Array.isArray(segments) || !segments.length) return null;
+
+        const fragment = document.createDocumentFragment();
+        fragment.appendChild(document.createTextNode(`${title}: `));
+
+        const keyTemplate = paragraph.querySelector('span');
+        for (const segment of segments) {
+            if (segment.type === 'text') {
+                if (segment.value) {
+                    fragment.appendChild(document.createTextNode(segment.value));
+                }
+                continue;
+            }
+
+            const keyNode = keyTemplate instanceof HTMLElement
+                ? keyTemplate.cloneNode(false)
+                : document.createElement('span');
+            keyNode.textContent = segment.value;
+            if (!(keyTemplate instanceof HTMLElement)) {
+                keyNode.style.fontStyle = 'italic';
+            }
+            fragment.appendChild(keyNode);
+        }
+
+        return fragment;
+    }
+
+    function applyInlineTooltipDescriptions(root, descriptionTemplatesByTitle, forcedTitle = '') {
+        if (!(root instanceof HTMLElement) || !descriptionTemplatesByTitle || !forcedTitle) return;
+
+        const normalizedTitle = normalizeLookupText(forcedTitle);
+        if (!normalizedTitle) return;
+
+        const template = descriptionTemplatesByTitle[normalizedTitle];
+        const watch = shouldLogFracasText(forcedTitle);
+        if (watch) {
+            logFracas('tooltip-inline-scan', {
+                forcedTitle,
+                normalizedTitle,
+                hasTemplate: typeof template === 'string' && !!template,
+                rootTag: root.tagName,
+                rootClass: root.className || ''
+            });
+        }
+        if (typeof template !== 'string' || !template) return;
+
+        const paragraphs = [];
+        if (root.matches('p.MuiTypography-root.MuiTypography-body2')) {
+            paragraphs.push(root);
+        }
+        for (const paragraph of root.querySelectorAll('p.MuiTypography-root.MuiTypography-body2')) {
+            paragraphs.push(paragraph);
+        }
+        if (watch) {
+            logFracas('tooltip-inline-paragraphs', {
+                forcedTitle,
+                count: paragraphs.length,
+                texts: paragraphs.map((paragraph) => normalizeLookupText(paragraph.textContent || ''))
+            });
+        }
+
+        const expectedText = normalizeLookupText(`${forcedTitle}: ${unwrapKeyTags(template)}`);
+        for (const paragraph of paragraphs) {
+            const currentText = normalizeLookupText(paragraph.textContent || '');
+            const startsWithTitle = currentText.startsWith(`${normalizedTitle}:`);
+            if (watch) {
+                logFracas('tooltip-inline-check', {
+                    forcedTitle,
+                    currentText,
+                    startsWithTitle,
+                    expectedText
+                });
+            }
+            if (!startsWithTitle) continue;
+            if (expectedText && currentText === expectedText) {
+                if (watch) {
+                    logFracas('tooltip-inline-skip-same', { forcedTitle, currentText });
+                }
+                continue;
+            }
+
+            const fragment = buildInlineTooltipDescriptionFragment(paragraph, forcedTitle, template);
+            if (!fragment) {
+                if (watch) {
+                    logFracas('tooltip-inline-no-fragment', { forcedTitle });
+                }
+                continue;
+            }
+
+            paragraph.textContent = '';
+            paragraph.appendChild(fragment);
+            if (watch) {
+                logFracas('tooltip-inline-applied', {
+                    forcedTitle,
+                    resultText: normalizeLookupText(paragraph.textContent || '')
+                });
             }
         }
     }
@@ -234,21 +568,46 @@
     ) {
         if (!enabled) return;
         const text = node.nodeValue;
+        const watch = shouldLogFracasText(text);
+        if (watch) {
+            logFracas('node-in', { text });
+        }
         const descriptionFirst = tryReplaceText(text, descriptionReplacements, descriptionTemplateMatchers, true);
         if (typeof descriptionFirst === 'string' && descriptionFirst !== text) {
             node.nodeValue = descriptionFirst;
+            if (watch) {
+                logFracas('node-out-description', { from: text, to: descriptionFirst });
+            }
             return;
         }
 
         const normalizedDescription = tryNormalizedExactReplace(text, descriptionNormalizedReplacements);
         if (typeof normalizedDescription === 'string' && normalizedDescription !== text) {
             node.nodeValue = normalizedDescription;
+            if (watch) {
+                logFracas('node-out-description-normalized', { from: text, to: normalizedDescription });
+            }
             return;
         }
 
         const wordFallback = tryReplaceText(text, wordReplacements, wordTemplateMatchers, true);
         if (typeof wordFallback === 'string' && wordFallback !== text) {
             node.nodeValue = wordFallback;
+            if (watch) {
+                logFracas('node-out-word', { from: text, to: wordFallback });
+            }
+            return;
+        }
+
+        if (watch) {
+            const normalized = normalizeLookupText(text);
+            logFracas('node-no-match', {
+                text,
+                normalized,
+                hasExactDescription: typeof descriptionReplacements[text] === 'string',
+                hasNormalizedDescription: typeof descriptionNormalizedReplacements[normalized] === 'string',
+                hasExactWord: typeof wordReplacements[text] === 'string'
+            });
         }
     }
 
@@ -257,8 +616,10 @@
         descriptionReplacements,
         descriptionTemplateMatchers,
         descriptionNormalizedReplacements,
+        descriptionTemplatesByTitle,
         wordReplacements,
-        wordTemplateMatchers
+        wordTemplateMatchers,
+        forcedTitle = ''
     ) {
         const walker = document.createTreeWalker(
             element,
@@ -276,6 +637,95 @@
                 wordTemplateMatchers
             );
         }
+
+        applyRuleDescriptionTemplates(element, descriptionTemplatesByTitle, forcedTitle);
+        applyInlineTooltipDescriptions(element, descriptionTemplatesByTitle, forcedTitle);
+    }
+
+    function translateTooltipFromTrigger(
+        trigger,
+        descriptionReplacements,
+        descriptionTemplateMatchers,
+        descriptionNormalizedReplacements,
+        descriptionTemplatesByTitle,
+        wordReplacements,
+        wordTemplateMatchers
+    ) {
+        if (!(trigger instanceof HTMLElement)) return;
+
+        const labelledBy = String(trigger.getAttribute('aria-labelledby') || '').trim();
+        if (!labelledBy) return;
+
+        const forcedTitle = normalizeLookupText(trigger.textContent || '');
+        if (!forcedTitle) return;
+        const normalizedTitle = normalizeLookupText(forcedTitle);
+        if (shouldLogFracasText(forcedTitle)) {
+            logFracas('tooltip-trigger-translate', {
+                forcedTitle,
+                labelledBy,
+                hasTemplate: typeof descriptionTemplatesByTitle[normalizedTitle] === 'string',
+                template: descriptionTemplatesByTitle[normalizedTitle] || null
+            });
+        }
+
+        const ids = labelledBy.split(/\s+/).filter(Boolean);
+        for (const id of ids) {
+            const tooltip = document.getElementById(id);
+            if (!(tooltip instanceof HTMLElement)) {
+                logFracas('tooltip-target-missing', { id, forcedTitle });
+                continue;
+            }
+
+            logFracas('tooltip-target-found', {
+                id,
+                forcedTitle,
+                text: normalizeLookupText(tooltip.textContent || ''),
+                html: tooltip.innerHTML
+            });
+
+            traverseAndReplace(
+                tooltip,
+                descriptionReplacements,
+                descriptionTemplateMatchers,
+                descriptionNormalizedReplacements,
+                descriptionTemplatesByTitle,
+                wordReplacements,
+                wordTemplateMatchers,
+                forcedTitle
+            );
+        }
+    }
+
+    function translateTooltipElement(
+        tooltip,
+        forcedTitle,
+        descriptionReplacements,
+        descriptionTemplateMatchers,
+        descriptionNormalizedReplacements,
+        descriptionTemplatesByTitle,
+        wordReplacements,
+        wordTemplateMatchers
+    ) {
+        if (!(tooltip instanceof HTMLElement) || !forcedTitle) return;
+
+        if (shouldLogFracasText(forcedTitle) || shouldLogFracasText(tooltip.textContent || '')) {
+            logFracas('tooltip-element-translate', {
+                forcedTitle,
+                text: normalizeLookupText(tooltip.textContent || ''),
+                html: tooltip.innerHTML
+            });
+        }
+
+        traverseAndReplace(
+            tooltip,
+            descriptionReplacements,
+            descriptionTemplateMatchers,
+            descriptionNormalizedReplacements,
+            descriptionTemplatesByTitle,
+            wordReplacements,
+            wordTemplateMatchers,
+            forcedTitle
+        );
     }
 
     function buildNormalizedReplacementMap(replacements) {
@@ -627,6 +1077,7 @@
             const targetLang = hasEntries(explicitRules?.[sourceLang])
                 ? pickTargetLanguage(explicitRules)
                 : pickTargetLanguage(explicitSpells);
+            logFracas('target-language-explicit', { targetLang, activeSystem: getActiveSystemFromUrl() });
 
             const sourceRules = {
                 ...(explicitRules?.[sourceLang] || {}),
@@ -639,6 +1090,7 @@
             const activeSystem = getActiveSystemFromUrl();
             const words = {};
             const descriptions = {};
+            const descriptionTemplatesByTitle = {};
             const sourceTitleToRuleKey = {};
             const sourceRuleTitlesByKey = {};
 
@@ -704,6 +1156,17 @@
                     activeSystem && typeof targetRawBySystem[activeSystem] === 'string' && targetRawBySystem[activeSystem]
                         ? targetRawBySystem[activeSystem]
                         : null;
+                if (ruleKey === 'Smash') {
+                    logFracas('smash-dictionary-entry-explicit', {
+                        ruleKey,
+                        normalizedSourceTitle,
+                        normalizedTargetTitle,
+                        sourceDesc: sourceDesc.map(d => ({ system: d?.system, text: unwrapKeyTags(d?.text, resolveSourceKeyword) })),
+                        targetDesc: targetDesc.map(d => ({ system: d?.system, text: unwrapKeyTags(d?.text, resolveTargetKeyword) })),
+                        activeSystem,
+                        activeSystemText
+                    });
+                }
 
                 if (activeSystemText) {
                     for (const sourceDescEntry of sourceDesc) {
@@ -715,6 +1178,20 @@
 
                             if (activeSystemRawText) {
                                 addDescriptionChunkMappings(descriptions, sourceDescEntry.text, activeSystemRawText);
+                            }
+                        }
+                    }
+                    if (activeSystemRawText) {
+                        if (normalizedSourceTitle) {
+                            const key = normalizeLookupText(normalizedSourceTitle);
+                            if (!descriptionTemplatesByTitle[key]) {
+                                descriptionTemplatesByTitle[key] = replaceKeyTags(activeSystemRawText, resolveTargetKeyword, true);
+                            }
+                        }
+                        if (normalizedTargetTitle) {
+                            const key = normalizeLookupText(normalizedTargetTitle);
+                            if (!descriptionTemplatesByTitle[key]) {
+                                descriptionTemplatesByTitle[key] = replaceKeyTags(activeSystemRawText, resolveTargetKeyword, true);
                             }
                         }
                     }
@@ -764,23 +1241,46 @@
 
                         if (translatedRawText) {
                             addDescriptionChunkMappings(descriptions, sourceDescEntry.text, translatedRawText);
+                            if (normalizedSourceTitle) {
+                                const key = normalizeLookupText(normalizedSourceTitle);
+                                if (!descriptionTemplatesByTitle[key]) {
+                                    descriptionTemplatesByTitle[key] = replaceKeyTags(translatedRawText, resolveTargetKeyword, true);
+                                }
+                            }
+                            if (normalizedTargetTitle) {
+                                const key = normalizeLookupText(normalizedTargetTitle);
+                                if (!descriptionTemplatesByTitle[key]) {
+                                    descriptionTemplatesByTitle[key] = replaceKeyTags(translatedRawText, resolveTargetKeyword, true);
+                                }
+                            }
                         }
                     }
                 }
             }
 
             if (hasEntries(words) || hasEntries(descriptions)) {
-                return { words, descriptions };
+                logFracas('dictionary-build-explicit', {
+                    wordsCount: Object.keys(words).length,
+                    descriptionsCount: Object.keys(descriptions).length,
+                    smashTitle: words['Smash'],
+                    smashDescription: descriptions['Ignores Regeneration, and against units where most models have Defense 5+ to Defense 6+, this weapon gets Blast(+3).'],
+                    smashPrefix: descriptions['Ignores Regeneration, and against units where most models have '],
+                    smashTemplate: descriptionTemplatesByTitle['Smash'],
+                    fracasTemplate: descriptionTemplatesByTitle['Fracas']
+                });
+                return { words, descriptions, descriptionTemplatesByTitle };
             }
         }
 
         if (hasEntries(raw?.[sourceLang])) {
             const targetLang = pickTargetLanguage(raw);
+            logFracas('target-language-raw', { targetLang, activeSystem: getActiveSystemFromUrl() });
             const sourceRules = raw[sourceLang] || {};
             const targetRules = raw[targetLang] || {};
             const activeSystem = getActiveSystemFromUrl();
             const words = {};
             const descriptions = {};
+            const descriptionTemplatesByTitle = {};
             const sourceTitleToRuleKey = {};
             const sourceRuleTitlesByKey = {};
 
@@ -846,6 +1346,17 @@
                     activeSystem && typeof targetRawBySystem[activeSystem] === 'string' && targetRawBySystem[activeSystem]
                         ? targetRawBySystem[activeSystem]
                         : null;
+                if (ruleKey === 'Smash') {
+                    logFracas('smash-dictionary-entry-raw', {
+                        ruleKey,
+                        normalizedSourceTitle,
+                        normalizedTargetTitle,
+                        sourceDesc: sourceDesc.map(d => ({ system: d?.system, text: unwrapKeyTags(d?.text, resolveSourceKeyword) })),
+                        targetDesc: targetDesc.map(d => ({ system: d?.system, text: unwrapKeyTags(d?.text, resolveTargetKeyword) })),
+                        activeSystem,
+                        activeSystemText
+                    });
+                }
 
                 if (activeSystemText) {
                     for (const sourceDescEntry of sourceDesc) {
@@ -857,6 +1368,20 @@
 
                             if (activeSystemRawText) {
                                 addDescriptionChunkMappings(descriptions, sourceDescEntry.text, activeSystemRawText);
+                            }
+                        }
+                    }
+                    if (activeSystemRawText) {
+                        if (normalizedSourceTitle) {
+                            const key = normalizeLookupText(normalizedSourceTitle);
+                            if (!descriptionTemplatesByTitle[key]) {
+                                descriptionTemplatesByTitle[key] = replaceKeyTags(activeSystemRawText, resolveTargetKeyword, true);
+                            }
+                        }
+                        if (normalizedTargetTitle) {
+                            const key = normalizeLookupText(normalizedTargetTitle);
+                            if (!descriptionTemplatesByTitle[key]) {
+                                descriptionTemplatesByTitle[key] = replaceKeyTags(activeSystemRawText, resolveTargetKeyword, true);
                             }
                         }
                     }
@@ -906,13 +1431,34 @@
 
                         if (translatedRawText) {
                             addDescriptionChunkMappings(descriptions, sourceDescEntry.text, translatedRawText);
+                            if (normalizedSourceTitle) {
+                                const key = normalizeLookupText(normalizedSourceTitle);
+                                if (!descriptionTemplatesByTitle[key]) {
+                                    descriptionTemplatesByTitle[key] = replaceKeyTags(translatedRawText, resolveTargetKeyword, true);
+                                }
+                            }
+                            if (normalizedTargetTitle) {
+                                const key = normalizeLookupText(normalizedTargetTitle);
+                                if (!descriptionTemplatesByTitle[key]) {
+                                    descriptionTemplatesByTitle[key] = replaceKeyTags(translatedRawText, resolveTargetKeyword, true);
+                                }
+                            }
                         }
                     }
                 }
             }
 
             if (hasEntries(words) || hasEntries(descriptions)) {
-                return { words, descriptions };
+                logFracas('dictionary-build-raw', {
+                    wordsCount: Object.keys(words).length,
+                    descriptionsCount: Object.keys(descriptions).length,
+                    smashTitle: words['Smash'],
+                    smashDescription: descriptions['Ignores Regeneration, and against units where most models have Defense 5+ to Defense 6+, this weapon gets Blast(+3).'],
+                    smashPrefix: descriptions['Ignores Regeneration, and against units where most models have '],
+                    smashTemplate: descriptionTemplatesByTitle['Smash'],
+                    fracasTemplate: descriptionTemplatesByTitle['Fracas']
+                });
+                return { words, descriptions, descriptionTemplatesByTitle };
             }
         }
 
@@ -940,6 +1486,7 @@
             const targetDict = raw[targetLang] || {};
             const words = {};
             const descriptions = {};
+            const descriptionTemplatesByTitle = {};
 
             for (const key of Object.keys(sourceDict)) {
                 const sourceText = sourceDict[key];
@@ -965,7 +1512,7 @@
                 }
             }
 
-            return { words, descriptions };
+            return { words, descriptions, descriptionTemplatesByTitle };
         }
 
         if (raw?.words && hasEntries(raw.words[sourceLang])) {
@@ -974,11 +1521,12 @@
             const descriptions = hasEntries(descContainer[sourceLang])
                 ? buildPairs(descContainer[sourceLang], descContainer[targetLang] || {})
                 : {};
+            const descriptionTemplatesByTitle = {};
 
-            return { words, descriptions };
+            return { words, descriptions, descriptionTemplatesByTitle };
         }
 
-        return { words: {}, descriptions: {} };
+        return { words: {}, descriptions: {}, descriptionTemplatesByTitle: {} };
     }
 
     function buildTemplateMatchers(exactReplacements) {
@@ -1010,6 +1558,7 @@
     loadEnabledState()
         .then((isEnabledValue) => {
             enabled = isEnabledValue;
+            logFracas('startup', { enabled, href: window.location.href });
             if (!enabled) return null;
             return fetch(jsonUrl)
                 .then(response => response.text())
@@ -1017,6 +1566,7 @@
                 .then(raw => normalizeReplacements(raw))
                 .then(replacements => {
                     const descriptionReplacements = replacements.descriptions || {};
+                    const descriptionTemplatesByTitle = replacements.descriptionTemplatesByTitle || {};
                     const wordReplacements = replacements.words || {};
                     const descriptionTemplateMatchers = buildTemplateMatchers(descriptionReplacements);
                     const wordTemplateMatchers = buildTemplateMatchers(wordReplacements);
@@ -1027,26 +1577,126 @@
                         descriptionReplacements,
                         descriptionTemplateMatchers,
                         descriptionNormalizedReplacements,
+                        descriptionTemplatesByTitle,
                         wordReplacements,
                         wordTemplateMatchers
                     );
+
+                    logFracas('tooltip-hooks-installed', {
+                        bodyReady: !!document.body,
+                        hasSmashTemplate: typeof descriptionTemplatesByTitle['Smash'] === 'string',
+                        hasFracasTemplate: typeof descriptionTemplatesByTitle['Fracas'] === 'string'
+                    });
+
+                    const scheduleTooltipTranslation = (target) => {
+                        logFracas('tooltip-event-target', describeNodeForLog(target));
+                        const trigger = target instanceof Element
+                            ? target.closest('span.rule-list-item[aria-labelledby]')
+                            : null;
+                        if (!(trigger instanceof HTMLElement)) {
+                            if (target instanceof Element) {
+                                const nearbyTrigger = target.closest('span.rule-list-item');
+                                if (nearbyTrigger instanceof HTMLElement) {
+                                    lastHoveredRuleTitle = normalizeLookupText(nearbyTrigger.textContent || '');
+                                    if (shouldLogFracasText(nearbyTrigger.textContent || '')) {
+                                        logFracas('tooltip-trigger-without-aria', {
+                                            ...describeNodeForLog(nearbyTrigger),
+                                            lastHoveredRuleTitle
+                                        });
+                                    }
+                                }
+                            }
+                            return;
+                        }
+
+                        lastHoveredRuleTitle = normalizeLookupText(trigger.textContent || '');
+
+                        logFracas('tooltip-trigger', {
+                            text: normalizeLookupText(trigger.textContent || ''),
+                            labelledBy: trigger.getAttribute('aria-labelledby')
+                        });
+
+                        const delays = [0, 25, 75, 150, 300];
+                        for (const delay of delays) {
+                            setTimeout(() => {
+                                translateTooltipFromTrigger(
+                                    trigger,
+                                    descriptionReplacements,
+                                    descriptionTemplateMatchers,
+                                    descriptionNormalizedReplacements,
+                                    descriptionTemplatesByTitle,
+                                    wordReplacements,
+                                    wordTemplateMatchers
+                                );
+                            }, delay);
+                        }
+                    };
+
+                    document.addEventListener('mouseover', (event) => {
+                        if (event.target instanceof Element) {
+                            const text = normalizeLookupText(event.target.textContent || '');
+                            if (shouldLogFracasText(text) || event.target.closest('span.rule-list-item')) {
+                                logFracas('mouseover-captured', describeNodeForLog(event.target));
+                            }
+                        }
+                        scheduleTooltipTranslation(event.target);
+                    }, true);
+
+                    document.addEventListener('focusin', (event) => {
+                        if (event.target instanceof Element) {
+                            const text = normalizeLookupText(event.target.textContent || '');
+                            if (shouldLogFracasText(text) || event.target.closest('span.rule-list-item')) {
+                                logFracas('focusin-captured', describeNodeForLog(event.target));
+                            }
+                        }
+                        scheduleTooltipTranslation(event.target);
+                    }, true);
 
                     const observer = new MutationObserver((mutations) => {
                         for (const mutation of mutations) {
                             if (mutation.type === 'childList') {
                                 for (const node of mutation.addedNodes) {
-                                    if (node.nodeType === Node.ELEMENT_NODE) {
-                                        traverseAndReplace(
-                                            node,
-                                            descriptionReplacements,
-                                            descriptionTemplateMatchers,
-                                            descriptionNormalizedReplacements,
-                                            wordReplacements,
-                                            wordTemplateMatchers
-                                        );
+                                    if (node instanceof Element) {
+                                        if (
+                                            node.matches('div[role="tooltip"]') ||
+                                            node.querySelector('div[role="tooltip"]') ||
+                                            shouldLogFracasText(node.textContent || '')
+                                        ) {
+                                            logFracas('mutation-added-node', describeNodeForLog(node));
+                                        }
                                     }
-                                }
-                            } else if (mutation.type === 'characterData') {
+                                    if (node.nodeType === Node.ELEMENT_NODE) {
+                                                traverseAndReplace(
+                                                    node,
+                                                    descriptionReplacements,
+                                                    descriptionTemplateMatchers,
+                                                    descriptionNormalizedReplacements,
+                                                    descriptionTemplatesByTitle,
+                                                    wordReplacements,
+                                                    wordTemplateMatchers
+                                                );
+
+                                                const tooltipNode = node.matches('div[role="tooltip"]')
+                                                    ? node
+                                                    : node.querySelector('div[role="tooltip"]');
+                                                if (
+                                                    tooltipNode instanceof HTMLElement &&
+                                                    lastHoveredRuleTitle
+                                                ) {
+                                                    translateTooltipElement(
+                                                        tooltipNode,
+                                                        lastHoveredRuleTitle,
+                                                        descriptionReplacements,
+                                                        descriptionTemplateMatchers,
+                                                        descriptionNormalizedReplacements,
+                                                        descriptionTemplatesByTitle,
+                                                        wordReplacements,
+                                                        wordTemplateMatchers
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    } else if (mutation.type === 'characterData') {
                                 processTextNode(
                                     mutation.target,
                                     descriptionReplacements,
